@@ -46,9 +46,13 @@ const BOT_REDIRECT_URI = process.env.DISCORD_BOT_REDIRECT_URI ||
   REDIRECT_URI.replace(/\/auth\/callback$/, '/auth/bot-callback');
 function botInviteUrl(gid) {
   if (!CLIENT_ID) return '';
+  /* response_type=code مع redirect_uri يحتاج scope إضافيًا (identify)
+   * وإلا يرد Discord بـ Invalid Form Body عند تأكيد الإضافة.
+   * integration_type=0 يعني تثبيتًا على سيرفر (Guild Install) لا على حساب. */
   const q = new URLSearchParams({
-    client_id: CLIENT_ID, scope: 'bot applications.commands',
+    client_id: CLIENT_ID, scope: 'bot applications.commands identify',
     permissions: BOT_PERMISSIONS, guild_id: gid, disable_guild_select: 'true',
+    integration_type: '0',
     response_type: 'code', redirect_uri: BOT_REDIRECT_URI
   });
   return 'https://discord.com/oauth2/authorize?' + q;
@@ -416,22 +420,33 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (gm[2] === 'overview' && req.method === 'GET') {
-        if (!BOT_TOKEN) return send(res, 200, { botConfigured: false, botInGuild: null, inviteUrl: botInviteUrl(gid), channels: [], roles: [], botMember: null });
-        let guild, channels, roles, me;
+        if (!BOT_TOKEN) return send(res, 200, { botConfigured: false, botInGuild: null, inviteUrl: botInviteUrl(gid), channels: [], roles: [], botMember: null,
+          error: 'DISCORD_TOKEN غير مضبوط في متغيرات بيئة الخادم، فلا تظهر رومات السيرفر.' });
+        let guild;
         try {
-          [guild, channels, roles, me] = await Promise.all([
-          discordBot('GET', `/guilds/${gid}?with_counts=true`),
-          discordBot('GET', `/guilds/${gid}/channels`),
-          discordBot('GET', `/guilds/${gid}/roles`),
-          discordBot('GET', `/guilds/${gid}/members/@me`)
-          ]);
+          guild = await discordBot('GET', `/guilds/${gid}?with_counts=true`);
         } catch (e) {
+          // توكن غير صالح (مثلًا بعد Reset Token ولم يُحدَّث في الخادم): نقولها صراحة
+          if (e.status === 401)
+            return send(res, 200, { botConfigured: true, botInGuild: null, inviteUrl: botInviteUrl(gid),
+              channels: [], roles: [], botMember: null,
+              error: 'توكن البوت في الخادم غير صالح: حدّث DISCORD_TOKEN في Render بالتوكن الحالي بعد Reset Token، وبعدها حدّث الصفحة فتظهر الرومات.' });
           // البوت لسّه ما دخل هذا السيرفر: نعطي الواجهة رابط إضافته بصلاحياته
           if (e.status === 404 || e.status === 403)
             return send(res, 200, { botConfigured: true, botInGuild: false, inviteUrl: botInviteUrl(gid),
               channels: [], roles: [], botMember: null });
           throw e;
         }
+        /* كل طلب وحده: فشل واحد (مثل جلب عضو البوت) لا يمسح القنوات والرتب */
+        const settled = await Promise.allSettled([
+          discordBot('GET', `/guilds/${gid}/channels`),
+          discordBot('GET', `/guilds/${gid}/roles`),
+          discordBot('GET', `/guilds/${gid}/members/@me`)
+        ]);
+        const val = (r, fallback) => (r.status === 'fulfilled' ? r.value : fallback);
+        const channels = val(settled[0], []);
+        const roles = val(settled[1], []);
+        const me = val(settled[2], {});
         return send(res, 200, {
           botConfigured: true, botInGuild: true,
           guild: { id: guild.id, name: guild.name, icon: guild.icon, memberCount: guild.approximate_member_count || null },
